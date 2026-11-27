@@ -801,7 +801,10 @@ class PreviewController(NSObject):
 		width = view.bounds().size.width
 		height = view.bounds().size.height
 		margin = 12.0
-		preview_h = PREVIEW_HEIGHT
+		axis_rows = max(1, len(self._axis_rows))
+		axes_h = axis_rows * 28.0 + 8.0
+		controls_h = 28.0 + 30.0 + axes_h + 16.0
+		preview_h = max(140.0, height - margin * 2.0 - controls_h)
 		y = height - margin - preview_h
 		self.preview.setFrame_(NSMakeRect(margin, y, width - 2 * margin, preview_h))
 
@@ -822,6 +825,21 @@ class PreviewController(NSObject):
 		axes_height = max(40.0, axes_top - axes_bottom)
 		self.axes_container.setFrame_(NSMakeRect(margin, axes_bottom, width - 2 * margin, axes_height))
 		self._layout_axis_rows()
+		self._apply_preview_scale()
+
+	@objc.python_method
+	def _preview_point_size(self):
+		"""Size slider at the default preview height; grow the glyphs with the window."""
+		slider = float(self.size_slider.doubleValue())
+		preview_h = float(self.preview.bounds().size.height) if self.preview is not None else PREVIEW_HEIGHT
+		return slider * (preview_h / float(PREVIEW_HEIGHT))
+
+	@objc.python_method
+	def _apply_preview_scale(self):
+		if self.preview is None:
+			return
+		self.preview._size = self._preview_point_size()
+		self.preview.setNeedsDisplay_(True)
 
 	@objc.python_method
 	def _layout_axis_rows(self):
@@ -1008,7 +1026,7 @@ class PreviewController(NSObject):
 		if self._closed:
 			return
 		font = _current_font()
-		size = float(self.size_slider.doubleValue())
+		size = self._preview_point_size()
 		self.size_value.setStringValue_("%d" % int(round(size)))
 		for row in self._axis_rows:
 			row["value"].setStringValue_("%.0f" % row["slider"].doubleValue())
