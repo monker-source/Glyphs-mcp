@@ -3,42 +3,28 @@
 
 from __future__ import division, print_function, unicode_literals
 
+import re
 import traceback
 
 import objc
-
-# CORNER=16, CAP=17, BRUSH=18, SEGMENT=19
-_DECORATION_HINT_TYPES = (16, 17, 18, 19)
-
-
-def _decoration_hint_count(layer):
-	count = 0
-	try:
-		hints = list(getattr(layer, "hints", None) or [])
-	except Exception:
-		return 0
-	for hint in hints:
-		try:
-			htype = int(getattr(hint, "type", -1))
-		except Exception:
-			continue
-		if htype in _DECORATION_HINT_TYPES:
-			count += 1
-	return count
-
 
 from AppKit import (
 	NSApplication,
 	NSBackingStoreBuffered,
 	NSBezierPath,
+	NSButton,
 	NSColor,
+	NSControlSizeSmall,
 	NSFont,
 	NSGraphicsContext,
+	NSImage,
 	NSMakeRect,
 	NSPanel,
 	NSPopUpButton,
+	NSRectClip,
 	NSScreen,
 	NSSlider,
+	NSTextAlignmentCenter,
 	NSTextField,
 	NSView,
 	NSWindowStyleMaskClosable,
@@ -50,7 +36,6 @@ from Foundation import NSAffineTransform, NSAttributedString, NSObject
 from GlyphsApp import (
 	DOCUMENTACTIVATED,
 	GSControlLayer,
-	GSGlyph,
 	GSInstance,
 	Glyphs,
 	TABDIDOPEN,
@@ -65,12 +50,33 @@ except Exception:
 
 
 PANEL_WIDTH = 520
-PREVIEW_HEIGHT = 200
+PANEL_HEIGHT = 320
 DEFAULT_SAMPLE = ""
-DEFAULT_SIZE = 72.0
-MIN_SIZE = 12.0
-MAX_SIZE = 200.0
+DEFAULT_SIZE = 120.0
+MIN_SIZE = 8.0
+MAX_SIZE = 2000.0
+SIZE_STEP = 10.0
+SIZE_DEFAULTS_KEY = "com.variablepreview.size"
 MAX_TAB_GLYPHS = 64
+MARGIN = 12.0
+TOP_MARGIN = 10.0
+ROW_HEIGHT = 22.0
+LABEL_HEIGHT = 16.0
+MAX_LABEL_WIDTH = 110.0
+SLIDER_WIDTH = 120.0
+VALUE_WIDTH = 44.0
+BOTTOM_BAR_HEIGHT = 32.0
+MIN_PREVIEW_HEIGHT = 100.0
+
+
+def _parse_number(text):
+	"""Read "241", "241 pt" or "62,5"; None when there is no number."""
+	match = re.search(r"-?\d+(?:[.,]\d+)?", text or "")
+	return float(match.group(0).replace(",", ".")) if match else None
+
+
+def _format_number(value):
+	return ("%.2f" % value).rstrip("0").rstrip(".")
 
 
 def _current_font():
@@ -113,20 +119,6 @@ def _instance_axis_values(instance, axis_count):
 		except Exception:
 			continue
 	return [0.0] * axis_count
-
-
-def _set_instance_axes(instance, location):
-	location = [float(v) for v in location]
-	for attr in ("internalAxesValues", "axes"):
-		try:
-			setattr(instance, attr, list(location))
-			return
-		except Exception:
-			continue
-	try:
-		instance.axes = list(location)
-	except Exception:
-		pass
 
 
 def _axis_ranges(font):
@@ -289,207 +281,53 @@ def _glyph_names_from_text(font, sample):
 	return names
 
 
-def _layer_path_any(layer):
-	for attr in ("completeBezierPath", "bezierPath"):
-		try:
-			path = getattr(layer, attr, None)
-			if path is not None:
-				return path, attr
-		except Exception:
-			continue
-	return None, None
-
-
-def _ensure_glyph_font(glyph, font):
-	"""Interpolated glyphs often have parent(font)=None; corners need the font."""
-	if glyph is None or font is None:
-		return False
-	try:
-		if getattr(glyph, "parent", None) is None:
-			glyph.parent = font
-	except Exception:
-		pass
-	try:
-		return bool(getattr(glyph, "parent", None))
-	except Exception:
-		return False
-
-
-def _ensure_layer_parent(layer, glyph, font=None):
-	"""Attach glyph (and glyph→font) so corner components can resolve."""
-	if layer is None:
-		return False
-	if font is not None:
-		_ensure_glyph_font(glyph, font)
-	if glyph is not None:
-		try:
-			if getattr(layer, "parent", None) is None:
-				layer.parent = glyph
-		except Exception:
-			pass
-	try:
-		return bool(getattr(layer, "parent", None)) and bool(
-			getattr(getattr(layer, "parent", None), "parent", None)
-			or (glyph is not None and getattr(glyph, "parent", None))
-		)
-	except Exception:
-		return False
-
-
 def _fill_path_at(path, x, baseline, scale):
 	if path is None:
-		return False
+		return
+	context = NSGraphicsContext.currentContext()
+	context.saveGraphicsState()
 	try:
-		draw_path = path.copy()
 		transform = NSAffineTransform.transform()
 		transform.translateXBy_yBy_(x, baseline)
 		transform.scaleBy_(scale)
-		draw_path.transformUsingAffineTransform_(transform)
-		NSColor.blackColor().set()
-		draw_path.fill()
-		return True
-	except Exception:
-		return False
+		transform.concat()
+		path.fill()
+	finally:
+		context.restoreGraphicsState()
 
 
-def _path_size(path):
-	try:
-		bounds = path.bounds()
-		return float(bounds.size.width), float(bounds.size.height)
-	except Exception:
-		return None
+def _interpolated_outlines(font, location, glyph_names):
+	"""Return (outlines, error). outlines is a list of (path_or_None, advance).
 
-
-def _layer_draw_path(layer, glyph=None, font=None):
-	"""Path with components, corners, and caps baked in.
-
-	Interpolated layers are not fully attached to a font, so decomposeCorners
-	only works after hosting a copy inside a temporary glyph in that font.
+	interpolatedFontProxy only interpolates the glyphs that are asked for, and its
+	layers resolve corner and cap components in completeBezierPath. The instance
+	points at the font but is never added to it, so the document is not changed.
+	Axis values must be set before the font: afterwards every change notifies the
+	whole document, which takes over 100 ms.
 	"""
-	host = None
-	host_name = ".vp.preview.tmp"
-	try:
-		_ensure_layer_parent(layer, glyph, font=font)
-		copy = layer.copy()
-		special_before = _decoration_hint_count(copy)
-		pre_decomp_path, _attr = _layer_path_any(copy)
-		pre_size = _path_size(pre_decomp_path)
-		path_count_before = 0
-		try:
-			path_count_before = len(list(copy.paths or []))
-		except Exception:
-			pass
-
-		if font is not None and special_before > 0:
-			try:
-				try:
-					existing = font.glyphs[host_name]
-					if existing is not None:
-						del font.glyphs[host_name]
-				except Exception:
-					pass
-				host = GSGlyph()
-				host.name = host_name
-				host.export = False
-				font.glyphs.append(host)
-				try:
-					while len(host.layers) > 0:
-						del host.layers[-1]
-				except Exception:
-					pass
-				host.layers.append(copy)
-			except Exception:
-				try:
-					if glyph is not None:
-						copy.parent = glyph
-				except Exception:
-					pass
-
-		try:
-			copy.decomposeCorners()
-		except Exception:
-			pass
-
-		special_after = _decoration_hint_count(copy)
-		path_count_after = 0
-		try:
-			path_count_after = len(list(copy.paths or []))
-		except Exception:
-			pass
-		path, _source = _layer_path_any(copy)
-		after_size = _path_size(path)
-		bounds_grew = (
-			pre_size is not None
-			and after_size is not None
-			and (after_size[0] > pre_size[0] + 0.5 or after_size[1] > pre_size[1] + 0.5)
-		)
-		hints_cleared = special_before > 0 and special_after < special_before
-		baked = special_before == 0 or path_count_after > path_count_before or bounds_grew or hints_cleared
-
-		if path is not None and baked:
-			return path
-		orig, _attr = _layer_path_any(layer)
-		return orig
-	except Exception:
-		orig, _attr = _layer_path_any(layer)
-		return orig
-	finally:
-		if host is not None and font is not None:
-			try:
-				del font.glyphs[host_name]
-			except Exception:
-				try:
-					font.glyphs.remove(host)
-				except Exception:
-					pass
-
-
-def _draw_layer_at(layer, x, baseline, scale, glyph=None, font=None):
-	"""Draw layer outlines, including corner and cap components when present."""
-	_ensure_layer_parent(layer, glyph, font=font)
-	path = _layer_draw_path(layer, glyph=glyph, font=font)
-	_fill_path_at(path, x, baseline, scale)
-
-
-def _interpolated_layers(font, location, glyph_names):
-	"""Return (layers, error). layers is a list of (layer_or_None, advance, glyph_or_None)."""
 	instance = GSInstance()
-	font.instances.append(instance)
-	try:
+	for axis, value in zip(font.axes, location):
+		instance.setAxisValueValue_forId_(float(value), axis.axisId)
+	instance.font = font
+	instance.updateInterpolationValues()
+	proxy = instance.interpolatedFontProxy
+	if proxy is None or not proxy.masters:
+		return [], "Interpolation returned no font"
+	master_id = proxy.masters[0].id
+	missing = (None, float(font.upm or 1000) * 0.35)
+	cache = {}
+	for name in glyph_names or []:
+		if name in cache:
+			continue
+		cache[name] = missing
 		try:
-			instance.manualInterpolation = False
+			glyph = proxy.glyphs[name]
+			layer = glyph.layers[master_id] if glyph is not None else None
+			if layer is not None:
+				cache[name] = (layer.completeBezierPath, float(layer.width or 0))
 		except Exception:
-			pass
-		_set_instance_axes(instance, location)
-		generated = instance.interpolatedFont
-		if generated is None:
-			return [], "Interpolation returned no font"
-		if not generated.masters:
-			return [], "Interpolated font has no masters"
-		master_id = generated.masters[0].id
-		layers = []
-		for name in glyph_names or []:
-			glyph = None
-			try:
-				glyph = generated.glyphs[name]
-			except Exception:
-				glyph = None
-			if glyph is None:
-				layers.append((None, float(generated.upm) * 0.35, None, generated))
-				continue
-			layer = glyph.layers[master_id]
-			_ensure_layer_parent(layer, glyph, font=generated)
-			advance = float(getattr(layer, "width", 0) or 0)
-			layers.append((layer, advance, glyph, generated))
-		return layers, None
-	finally:
-		try:
-			if instance in font.instances:
-				font.instances.remove(instance)
-			elif font.instances and font.instances[-1] is instance:
-				del font.instances[-1]
-		except Exception:
-			pass
+			print(traceback.format_exc())
+	return [cache[name] for name in glyph_names or []], None
 
 
 class PreviewDrawView(NSView):
@@ -592,7 +430,8 @@ class PreviewDrawView(NSView):
 		bounds = self.bounds()
 		scale = self._size / self._upm if self._upm > 0 else 1.0
 		total_width = sum(item[1] for item in self._layers) * scale
-		baseline = bounds.size.height * 0.28
+		# Center the cap height rather than the full line.
+		baseline = bounds.size.height * 0.5 - self._size * 0.33
 		x = max(12.0, (bounds.size.width - total_width) * 0.5)
 		return x, baseline, scale
 
@@ -664,10 +503,9 @@ class PreviewDrawView(NSView):
 
 	def drawRect_(self, rect):
 		bounds = self.bounds()
-		NSColor.whiteColor().set()
+		NSRectClip(bounds)
+		NSColor.textBackgroundColor().set()
 		NSBezierPath.fillRect_(bounds)
-		NSColor.colorWithCalibratedWhite_alpha_(0.82, 1.0).set()
-		NSBezierPath.strokeRect_(NSMakeRect(0.5, 0.5, bounds.size.width - 1.0, bounds.size.height - 1.0))
 
 		if self._inactive:
 			return
@@ -695,19 +533,12 @@ class PreviewDrawView(NSView):
 			hint = NSAttributedString.alloc().initWithString_attributes_("Type here", attrs)
 			hint.drawAtPoint_((14, bounds.size.height * 0.5 - 8))
 
+		NSColor.textColor().set()
 		for index, item in enumerate(self._layers):
-			layer = item[0]
-			advance = item[1]
-			glyph = item[2] if len(item) > 2 else None
-			owner_font = item[3] if len(item) > 3 else None
 			if index == self._caret:
 				caret_x = x
-			if layer is not None:
-				try:
-					_draw_layer_at(layer, x, baseline, scale, glyph=glyph, font=owner_font)
-				except Exception:
-					pass
-			x += advance * scale
+			_fill_path_at(item[0], x, baseline, scale)
+			x += item[1] * scale
 		if self._caret >= len(self._layers):
 			caret_x = x
 
@@ -725,6 +556,7 @@ class PreviewController(NSObject):
 	def setup(self):
 		self._closed = False
 		self._scheduled = False
+		self._interface_scheduled = False
 		self._callbacks = False
 		self._shown = False
 		self._ready = False
@@ -739,7 +571,7 @@ class PreviewController(NSObject):
 		self.preview = None
 
 		self.panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-			NSMakeRect(0, 0, PANEL_WIDTH, 360),
+			NSMakeRect(0, 0, PANEL_WIDTH, PANEL_HEIGHT),
 			NSWindowStyleMaskTitled
 			| NSWindowStyleMaskClosable
 			| NSWindowStyleMaskResizable
@@ -752,33 +584,34 @@ class PreviewController(NSObject):
 		self.panel.setFloatingPanel_(True)
 		self.panel.setHidesOnDeactivate_(True)
 		self.panel.setBecomesKeyOnlyIfNeeded_(False)
-		self.panel.setMinSize_((420, 260))
+		self.panel.setTitlebarAppearsTransparent_(True)
+		self.panel.setBackgroundColor_(NSColor.textBackgroundColor())
 
 		view = self.panel.contentView()
 		self.preview = PreviewDrawView.alloc().initWithFrame_(
-			NSMakeRect(12, 180, PANEL_WIDTH - 24, PREVIEW_HEIGHT)
+			NSMakeRect(0, 0, PANEL_WIDTH, PANEL_HEIGHT)
 		)
 		self.preview.set_controller(self)
 		view.addSubview_(self.preview)
 
-		self.size_label = NSTextField.labelWithString_("Size")
-		view.addSubview_(self.size_label)
-		self.size_slider = NSSlider.alloc().initWithFrame_(NSMakeRect(0, 0, 100, 20))
-		self.size_slider.setMinValue_(MIN_SIZE)
-		self.size_slider.setMaxValue_(MAX_SIZE)
-		self.size_slider.setDoubleValue_(DEFAULT_SIZE)
-		self.size_slider.setContinuous_(True)
-		self.size_slider.setTarget_(self)
-		self.size_slider.setAction_("queueRefresh:")
-		view.addSubview_(self.size_slider)
-		self.size_value = NSTextField.labelWithString_("%d" % int(DEFAULT_SIZE))
-		view.addSubview_(self.size_value)
+		self._size = self._stored_size()
+		self.size_minus = self._icon_button("minus", "Smaller", "sizeDown:")
+		view.addSubview_(self.size_minus)
+		self.size_field = self._number_field("sizeEdited:", NSFont.systemFontSize())
+		self.size_field.setAlignment_(NSTextAlignmentCenter)
+		self.size_field.setToolTip_("Preview size. Type a value, or use the up and down arrow keys (with Shift: 10).")
+		view.addSubview_(self.size_field)
+		self.size_plus = self._icon_button("plus", "Larger", "sizeUp:")
+		view.addSubview_(self.size_plus)
+		self._show_size()
 
-		self.instance_label = NSTextField.labelWithString_("Instance")
-		view.addSubview_(self.instance_label)
 		self.instance_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(
-			NSMakeRect(0, 0, 100, 24), False
+			NSMakeRect(0, 0, 100, 22), False
 		)
+		self.instance_popup.setBordered_(False)
+		self.instance_popup.setControlSize_(NSControlSizeSmall)
+		self.instance_popup.setFont_(NSFont.systemFontOfSize_(11))
+		self.instance_popup.setToolTip_("Jump to an instance")
 		self.instance_popup.setTarget_(self)
 		self.instance_popup.setAction_("instanceChanged:")
 		view.addSubview_(self.instance_popup)
@@ -794,63 +627,174 @@ class PreviewController(NSObject):
 		return self
 
 	@objc.python_method
+	def _icon_button(self, symbol, description, action):
+		image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, description)
+		button = NSButton.buttonWithImage_target_action_(image, self, action)
+		button.setBordered_(False)
+		button.setContentTintColor_(NSColor.secondaryLabelColor())
+		button.setToolTip_(description)
+		return button
+
+	@objc.python_method
+	def _number_field(self, action, font_size):
+		field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 60, 18))
+		field.setBordered_(False)
+		field.setDrawsBackground_(False)
+		field.setFont_(NSFont.monospacedDigitSystemFontOfSize_weight_(font_size, 0.0))
+		field.cell().setUsesSingleLineMode_(True)
+		field.cell().setSendsActionOnEndEditing_(True)
+		field.setTarget_(self)
+		field.setAction_(action)
+		field.setDelegate_(self)
+		return field
+
+	@objc.python_method
 	def _layout_static(self):
 		if not getattr(self, "_ready", False) or self.preview is None:
 			return
-		view = self.panel.contentView()
-		width = view.bounds().size.width
-		height = view.bounds().size.height
-		margin = 12.0
-		axis_rows = max(1, len(self._axis_rows))
-		axes_h = axis_rows * 28.0 + 8.0
-		controls_h = 28.0 + 30.0 + axes_h + 16.0
-		preview_h = max(140.0, height - margin * 2.0 - controls_h)
-		y = height - margin - preview_h
-		self.preview.setFrame_(NSMakeRect(margin, y, width - 2 * margin, preview_h))
+		bounds = self.panel.contentView().bounds()
+		width = bounds.size.width
+		height = bounds.size.height
+		axes_h = len(self._axis_rows) * ROW_HEIGHT
+		top_h = TOP_MARGIN + axes_h
+		self.panel.setContentMinSize_((340, top_h + MIN_PREVIEW_HEIGHT + BOTTOM_BAR_HEIGHT))
 
-		y -= 28
-		self.size_label.setFrame_(NSMakeRect(margin, y + 2, 52, 20))
-		self.size_slider.setFrame_(NSMakeRect(margin + 56, y + 2, width - margin - 120, 20))
-		self.size_slider.setAutoresizingMask_(2)
-		self.size_value.setFrame_(NSMakeRect(width - margin - 48, y + 2, 48, 20))
-		self.size_value.setAutoresizingMask_(1)
-
-		y -= 30
-		self.instance_label.setFrame_(NSMakeRect(margin, y + 2, 52, 20))
-		self.instance_popup.setFrame_(NSMakeRect(margin + 56, y, width - margin - 68, 24))
-		self.instance_popup.setAutoresizingMask_(2)
-
-		axes_bottom = 8.0
-		axes_top = y - 8
-		axes_height = max(40.0, axes_top - axes_bottom)
-		self.axes_container.setFrame_(NSMakeRect(margin, axes_bottom, width - 2 * margin, axes_height))
+		self.axes_container.setFrame_(NSMakeRect(MARGIN, height - top_h, width - 2 * MARGIN, axes_h))
 		self._layout_axis_rows()
-		self._apply_preview_scale()
+		self.preview.setFrame_(
+			NSMakeRect(0, BOTTOM_BAR_HEIGHT, width, max(1.0, height - top_h - BOTTOM_BAR_HEIGHT))
+		)
+
+		# Bottom bar: instance menu on the left, size on the right.
+		center = BOTTOM_BAR_HEIGHT * 0.5
+		x = width - MARGIN - 20
+		self.size_plus.setFrame_(NSMakeRect(x, center - 10, 20, 20))
+		x -= 72
+		self.size_field.setFrame_(NSMakeRect(x, center - 9, 72, 18))
+		x -= 20
+		self.size_minus.setFrame_(NSMakeRect(x, center - 10, 20, 20))
+		self._layout_instance_popup()
 
 	@objc.python_method
-	def _preview_point_size(self):
-		"""Size slider at the default preview height; grow the glyphs with the window."""
-		slider = float(self.size_slider.doubleValue())
-		preview_h = float(self.preview.bounds().size.height) if self.preview is not None else PREVIEW_HEIGHT
-		return slider * (preview_h / float(PREVIEW_HEIGHT))
-
-	@objc.python_method
-	def _apply_preview_scale(self):
-		if self.preview is None:
-			return
-		self.preview._size = self._preview_point_size()
-		self.preview.setNeedsDisplay_(True)
+	def _layout_instance_popup(self):
+		self.instance_popup.sizeToFit()
+		available = self.size_minus.frame().origin.x - MARGIN - 8
+		popup_width = min(available, self.instance_popup.frame().size.width)
+		self.instance_popup.setFrame_(NSMakeRect(MARGIN - 4, BOTTOM_BAR_HEIGHT * 0.5 - 11, popup_width, 22))
 
 	@objc.python_method
 	def _layout_axis_rows(self):
-		bounds = self.axes_container.bounds()
-		width = bounds.size.width
-		row_h = 28.0
+		height = self.axes_container.bounds().size.height
+		label_w = 0.0
+		for row in self._axis_rows:
+			label_w = max(label_w, row["label"].fittingSize().width)
+		label_w = min(MAX_LABEL_WIDTH, label_w)
 		for index, row in enumerate(self._axis_rows):
-			y = bounds.size.height - (index + 1) * row_h
-			row["label"].setFrame_(NSMakeRect(0, y + 2, 110, 20))
-			row["slider"].setFrame_(NSMakeRect(116, y + 4, max(80.0, width - 180), 20))
-			row["value"].setFrame_(NSMakeRect(width - 56, y + 2, 56, 20))
+			y = height - (index + 1) * ROW_HEIGHT
+			text_y = y + (ROW_HEIGHT - LABEL_HEIGHT) * 0.5
+			slider_h = min(ROW_HEIGHT, max(16.0, row["slider"].fittingSize().height))
+			row["label"].setFrame_(NSMakeRect(0, text_y, label_w, LABEL_HEIGHT))
+			row["slider"].setFrame_(
+				NSMakeRect(label_w + 8, y + (ROW_HEIGHT - slider_h) * 0.5, SLIDER_WIDTH, slider_h)
+			)
+			row["value"].setFrame_(NSMakeRect(label_w + SLIDER_WIDTH + 12, text_y, VALUE_WIDTH, LABEL_HEIGHT))
+
+	# Size
+
+	@objc.python_method
+	def _stored_size(self):
+		try:
+			value = float(Glyphs.defaults[SIZE_DEFAULTS_KEY] or DEFAULT_SIZE)
+		except Exception:
+			value = DEFAULT_SIZE
+		return max(MIN_SIZE, min(MAX_SIZE, value))
+
+	@objc.python_method
+	def _show_size(self):
+		self.size_field.setStringValue_("%s pt" % _format_number(self._size))
+
+	@objc.python_method
+	def set_size(self, value):
+		if value is not None:
+			self._size = max(MIN_SIZE, min(MAX_SIZE, float(value)))
+			Glyphs.defaults[SIZE_DEFAULTS_KEY] = self._size
+		self._show_size()
+		self.preview._size = self._size
+		self.preview.setNeedsDisplay_(True)
+
+	def sizeDown_(self, _sender):
+		self.set_size(self._size - SIZE_STEP)
+
+	def sizeUp_(self, _sender):
+		self.set_size(self._size + SIZE_STEP)
+
+	def sizeEdited_(self, sender):
+		self.set_size(_parse_number(sender.stringValue()))
+
+	# Axis values
+
+	@objc.python_method
+	def _show_axis_value(self, row):
+		row["value"].setStringValue_(_format_number(row["slider"].doubleValue()))
+
+	@objc.python_method
+	def _set_axis_value(self, row, value):
+		if value is not None:
+			info = row["info"]
+			value = max(info["min"], min(info["max"], float(value)))
+			if value != row["slider"].doubleValue():
+				row["slider"].setDoubleValue_(value)
+				self._select_custom()
+				self.queueRefresh_(None)
+		self._show_axis_value(row)
+
+	@objc.python_method
+	def _select_custom(self):
+		if self.instance_popup.indexOfSelectedItem() > 0:
+			self.instance_popup.selectItemAtIndex_(0)
+			self._layout_instance_popup()
+
+	def axisSliderChanged_(self, sender):
+		row = self._axis_rows[sender.tag()]
+		info = row["info"]
+		# Whole units, except on short axes such as a 0-1 italic.
+		if info["max"] - info["min"] > 10:
+			sender.setDoubleValue_(max(info["min"], min(info["max"], round(sender.doubleValue()))))
+		self._select_custom()
+		self._show_axis_value(row)
+		self.queueRefresh_(None)
+
+	def axisValueEdited_(self, sender):
+		self._set_axis_value(self._axis_rows[sender.tag()], _parse_number(sender.stringValue()))
+
+	def control_textView_doCommandBySelector_(self, control, text_view, command):
+		"""Arrow keys step the value; Escape leaves the field instead of closing the panel."""
+		name = command.decode("ascii") if isinstance(command, bytes) else str(command)
+		steps = {
+			"moveUp:": 1.0,
+			"moveDown:": -1.0,
+			"moveUpAndModifySelection:": 10.0,
+			"moveDownAndModifySelection:": -10.0,
+		}
+		is_size = control == self.size_field
+		if name in steps:
+			number = _parse_number(text_view.string())
+			if is_size:
+				self.set_size((self._size if number is None else number) + steps[name])
+			else:
+				row = self._axis_rows[control.tag()]
+				self._set_axis_value(row, (row["slider"].doubleValue() if number is None else number) + steps[name])
+			control.selectText_(None)
+			return True
+		if name == "cancelOperation:":
+			control.abortEditing()
+			if is_size:
+				self._show_size()
+			else:
+				self._show_axis_value(self._axis_rows[control.tag()])
+			self.panel.makeFirstResponder_(None)
+			return True
+		return False
 
 	@objc.python_method
 	def show(self):
@@ -875,6 +819,7 @@ class PreviewController(NSObject):
 		self._synced_tab_id = None
 		self._ensure_callbacks()
 		self.panel.makeKeyAndOrderFront_(None)
+		self.panel.makeFirstResponder_(None)
 		self.refresh_font(force_rebuild=True)
 
 	@objc.python_method
@@ -913,22 +858,25 @@ class PreviewController(NSObject):
 		ranges = _axis_ranges(font) if font is not None else []
 		for info in ranges:
 			label = NSTextField.labelWithString_("%s" % info["name"])
+			label.setFont_(NSFont.systemFontOfSize_(11))
+			label.setTextColor_(NSColor.secondaryLabelColor())
 			label.setToolTip_(info["tag"] or info["name"])
 			self.axes_container.addSubview_(label)
 			slider = NSSlider.alloc().initWithFrame_(NSMakeRect(0, 0, 100, 20))
+			slider.setControlSize_(NSControlSizeSmall)
 			slider.setMinValue_(info["min"])
 			slider.setMaxValue_(info["max"])
 			slider.setDoubleValue_((info["min"] + info["max"]) * 0.5)
 			slider.setContinuous_(True)
 			slider.setTarget_(self)
-			slider.setAction_("queueRefresh:")
+			slider.setAction_("axisSliderChanged:")
 			slider.setTag_(info["index"])
 			self.axes_container.addSubview_(slider)
-			value = NSTextField.labelWithString_("0")
-			value.setFont_(NSFont.systemFontOfSize_(11))
+			value = self._number_field("axisValueEdited:", 11)
+			value.setTag_(info["index"])
 			self.axes_container.addSubview_(value)
 			self._axis_rows.append({"info": info, "label": label, "slider": slider, "value": value})
-		self._layout_axis_rows()
+		self._layout_static()
 
 	@objc.python_method
 	def _rebuild_instances(self, font):
@@ -945,6 +893,7 @@ class PreviewController(NSObject):
 				self._instance_map.append((index, instance))
 		finally:
 			self._updating = False
+			self._layout_instance_popup()
 
 	@objc.python_method
 	def current_location(self):
@@ -962,7 +911,7 @@ class PreviewController(NSObject):
 				high = row["info"]["max"]
 				value = max(low, min(high, value))
 				row["slider"].setDoubleValue_(value)
-				row["value"].setStringValue_("%.0f" % value)
+				self._show_axis_value(row)
 			if select_custom:
 				self.instance_popup.selectItemAtIndex_(0)
 		finally:
@@ -1026,10 +975,11 @@ class PreviewController(NSObject):
 		if self._closed:
 			return
 		font = _current_font()
-		size = self._preview_point_size()
-		self.size_value.setStringValue_("%d" % int(round(size)))
+		size = self._size
 		for row in self._axis_rows:
-			row["value"].setStringValue_("%.0f" % row["slider"].doubleValue())
+			# Leave a value alone while it is being typed.
+			if row["value"].currentEditor() is None:
+				self._show_axis_value(row)
 
 		if font is None:
 			self._sample_names = []
@@ -1055,7 +1005,7 @@ class PreviewController(NSObject):
 
 		location = self.current_location()
 		try:
-			layers, error = _interpolated_layers(font, location, glyph_names)
+			layers, error = _interpolated_outlines(font, location, glyph_names)
 			if error:
 				self.preview.set_preview([], float(font.upm or 1000), size, error=error, show_hint=False)
 				return
@@ -1097,6 +1047,7 @@ class PreviewController(NSObject):
 		location = _instance_axis_values(instance, len(self._axis_rows))
 		self.set_location(location, select_custom=False)
 		self.instance_popup.selectItemAtIndex_(index)
+		self._layout_instance_popup()
 		self.queueRefresh_(None)
 
 	def documentActivated_(self, _sender):
@@ -1107,6 +1058,9 @@ class PreviewController(NSObject):
 	def tabOrInterfaceChanged_(self, _sender):
 		if self._closed:
 			return
+		if self._interface_scheduled:
+			return
+		self._interface_scheduled = True
 		AppHelper.callAfter(self._refreshAfterInterface)
 
 	@objc.python_method
@@ -1116,6 +1070,7 @@ class PreviewController(NSObject):
 
 	@objc.python_method
 	def _refreshAfterInterface(self):
+		self._interface_scheduled = False
 		if self._closed:
 			return
 		# Tab switches / Edit-view text edits: re-follow when the active tab changes.
