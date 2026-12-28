@@ -26,11 +26,13 @@ from AppKit import (
 	NSSlider,
 	NSTextAlignmentCenter,
 	NSTextField,
+	NSTitlebarSeparatorStyleNone,
+	NSToolbar,
 	NSView,
 	NSWindowStyleMaskClosable,
 	NSWindowStyleMaskResizable,
 	NSWindowStyleMaskTitled,
-	NSWindowStyleMaskUtilityWindow,
+	NSWindowToolbarStyleUnified,
 )
 from Foundation import NSAffineTransform, NSAttributedString, NSObject
 from GlyphsApp import (
@@ -58,14 +60,14 @@ MAX_SIZE = 2000.0
 SIZE_STEP = 10.0
 SIZE_DEFAULTS_KEY = "com.variablepreview.size"
 MAX_TAB_GLYPHS = 64
-MARGIN = 12.0
-TOP_MARGIN = 10.0
+MARGIN = 18.0  # text then starts at 20, in line with the window buttons
+TOP_MARGIN = 0.0
 ROW_HEIGHT = 22.0
 LABEL_HEIGHT = 16.0
 MAX_LABEL_WIDTH = 110.0
 SLIDER_WIDTH = 120.0
 VALUE_WIDTH = 44.0
-BOTTOM_BAR_HEIGHT = 32.0
+BOTTOM_BAR_HEIGHT = 44.0
 MIN_PREVIEW_HEIGHT = 100.0
 
 
@@ -504,8 +506,6 @@ class PreviewDrawView(NSView):
 	def drawRect_(self, rect):
 		bounds = self.bounds()
 		NSRectClip(bounds)
-		NSColor.textBackgroundColor().set()
-		NSBezierPath.fillRect_(bounds)
 
 		if self._inactive:
 			return
@@ -574,8 +574,7 @@ class PreviewController(NSObject):
 			NSMakeRect(0, 0, PANEL_WIDTH, PANEL_HEIGHT),
 			NSWindowStyleMaskTitled
 			| NSWindowStyleMaskClosable
-			| NSWindowStyleMaskResizable
-			| NSWindowStyleMaskUtilityWindow,
+			| NSWindowStyleMaskResizable,
 			NSBackingStoreBuffered,
 			False,
 		)
@@ -585,6 +584,10 @@ class PreviewController(NSObject):
 		self.panel.setHidesOnDeactivate_(True)
 		self.panel.setBecomesKeyOnlyIfNeeded_(False)
 		self.panel.setTitlebarAppearsTransparent_(True)
+		# An empty toolbar gives the window buttons the standard inset from the corner.
+		self.panel.setToolbar_(NSToolbar.alloc().initWithIdentifier_("VariablePreviewToolbar"))
+		self.panel.setToolbarStyle_(NSWindowToolbarStyleUnified)
+		self.panel.setTitlebarSeparatorStyle_(NSTitlebarSeparatorStyleNone)
 		self.panel.setBackgroundColor_(NSColor.textBackgroundColor())
 
 		view = self.panel.contentView()
@@ -667,7 +670,7 @@ class PreviewController(NSObject):
 
 		# Bottom bar: instance menu on the left, size on the right.
 		center = BOTTOM_BAR_HEIGHT * 0.5
-		x = width - MARGIN - 20
+		x = width - MARGIN - 17
 		self.size_plus.setFrame_(NSMakeRect(x, center - 10, 20, 20))
 		x -= 72
 		self.size_field.setFrame_(NSMakeRect(x, center - 9, 72, 18))
@@ -680,7 +683,7 @@ class PreviewController(NSObject):
 		self.instance_popup.sizeToFit()
 		available = self.size_minus.frame().origin.x - MARGIN - 8
 		popup_width = min(available, self.instance_popup.frame().size.width)
-		self.instance_popup.setFrame_(NSMakeRect(MARGIN - 4, BOTTOM_BAR_HEIGHT * 0.5 - 11, popup_width, 22))
+		self.instance_popup.setFrame_(NSMakeRect(MARGIN - 6, BOTTOM_BAR_HEIGHT * 0.5 - 11, popup_width, 22))
 
 	@objc.python_method
 	def _layout_axis_rows(self):
