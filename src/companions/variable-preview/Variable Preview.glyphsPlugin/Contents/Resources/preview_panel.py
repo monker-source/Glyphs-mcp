@@ -59,7 +59,8 @@ MIN_SIZE = 8.0
 MAX_SIZE = 2000.0
 SIZE_STEP = 10.0
 SIZE_DEFAULTS_KEY = "com.variablepreview.size"
-MAX_TAB_GLYPHS = 64
+MAX_TAB_GLYPHS = 200
+PREVIEW_PADDING = 20.0
 MARGIN = 18.0  # text then starts at 20, in line with the window buttons
 TOP_MARGIN = 0.0
 ROW_HEIGHT = 22.0
@@ -348,6 +349,8 @@ class PreviewDrawView(NSView):
 		self._blink = None
 		self._inactive = False
 		self._show_hint = False
+		self._scroll = 0.0
+		self._reveal_pending = False
 		return self
 
 	@objc.python_method
@@ -381,7 +384,53 @@ class PreviewDrawView(NSView):
 		self._size = float(size or DEFAULT_SIZE)
 		self._error = error
 		self._show_hint = bool(show_hint)
+		if self._reveal_pending:
+			self._reveal_pending = False
+			self._reveal_caret()
 		self.setNeedsDisplay_(True)
+
+	@objc.python_method
+	def set_size(self, size):
+		"""Change the size, keeping the middle of the view in place."""
+		if size == self._size:
+			return
+		half = self.bounds().size.width * 0.5
+		text_x = self._scroll + half - PREVIEW_PADDING
+		self._scroll = text_x * size / self._size + PREVIEW_PADDING - half
+		self._size = size
+		self._clamp_scroll()
+		self.setNeedsDisplay_(True)
+
+	@objc.python_method
+	def _text_width(self):
+		scale = self._size / self._upm if self._upm > 0 else 1.0
+		return sum(item[1] for item in self._layers) * scale
+
+	@objc.python_method
+	def _clamp_scroll(self):
+		overflow = self._text_width() + 2 * PREVIEW_PADDING - self.bounds().size.width
+		self._scroll = max(0.0, min(self._scroll, overflow))
+
+	@objc.python_method
+	def _reveal_caret(self):
+		x, _, scale = self._layout_origin()
+		x += sum(item[1] for item in self._layers[: self._caret]) * scale
+		width = self.bounds().size.width
+		if x < PREVIEW_PADDING:
+			self._scroll += x - PREVIEW_PADDING
+		elif x > width - PREVIEW_PADDING:
+			self._scroll += x - (width - PREVIEW_PADDING)
+		self._clamp_scroll()
+
+	def scrollWheel_(self, event):
+		delta = event.scrollingDeltaX()
+		if not event.hasPreciseScrollingDeltas():
+			# Mouse wheel: let the vertical wheel scroll the line too.
+			delta = (delta or event.scrollingDeltaY()) * 20.0
+		if delta:
+			self._scroll -= delta
+			self._clamp_scroll()
+			self.setNeedsDisplay_(True)
 
 	def acceptsFirstResponder(self):
 		return True
@@ -431,10 +480,11 @@ class PreviewDrawView(NSView):
 	def _layout_origin(self):
 		bounds = self.bounds()
 		scale = self._size / self._upm if self._upm > 0 else 1.0
-		total_width = sum(item[1] for item in self._layers) * scale
+		total_width = self._text_width()
 		# Center the cap height rather than the full line.
 		baseline = bounds.size.height * 0.5 - self._size * 0.33
-		x = max(12.0, (bounds.size.width - total_width) * 0.5)
+		self._clamp_scroll()
+		x = max(PREVIEW_PADDING, (bounds.size.width - total_width) * 0.5) - self._scroll
 		return x, baseline, scale
 
 	@objc.python_method
@@ -454,6 +504,7 @@ class PreviewDrawView(NSView):
 
 	@objc.python_method
 	def _notify_text_changed(self):
+		self._reveal_pending = True
 		if self._controller is not None:
 			self._controller.previewTextEdited_(None)
 
@@ -480,11 +531,13 @@ class PreviewDrawView(NSView):
 			return
 		if key == 123:
 			self._caret = max(0, self._caret - 1)
+			self._reveal_caret()
 			self._caret_on = True
 			self.setNeedsDisplay_(True)
 			return
 		if key == 124:
 			self._caret = min(len(self._text), self._caret + 1)
+			self._reveal_caret()
 			self._caret_on = True
 			self.setNeedsDisplay_(True)
 			return
@@ -537,7 +590,9 @@ class PreviewDrawView(NSView):
 		for index, item in enumerate(self._layers):
 			if index == self._caret:
 				caret_x = x
-			_fill_path_at(item[0], x, baseline, scale)
+			# Skip glyphs well outside the view; allow for overhang.
+			if -self._size < x + item[1] * scale and x < bounds.size.width + self._size:
+				_fill_path_at(item[0], x, baseline, scale)
 			x += item[1] * scale
 		if self._caret >= len(self._layers):
 			caret_x = x
@@ -722,8 +777,7 @@ class PreviewController(NSObject):
 			self._size = max(MIN_SIZE, min(MAX_SIZE, float(value)))
 			Glyphs.defaults[SIZE_DEFAULTS_KEY] = self._size
 		self._show_size()
-		self.preview._size = self._size
-		self.preview.setNeedsDisplay_(True)
+		self.preview.set_size(self._size)
 
 	def sizeDown_(self, _sender):
 		self.set_size(self._size - SIZE_STEP)
