@@ -17,7 +17,7 @@ Then **relaunch Glyphs 3**. Open with **Window → Variable Preview…**.
 1. Open a multi-master / multi-axis font and an **Edit** tab.
 2. The preview copies the first line of glyphs from the active Edit tab. Switching tabs updates the sample; **Font View** clears the preview.
 3. Optionally click the preview and type to override until you change tabs again.
-4. Drag the axis sliders (top left) or type a value next to them; set the size in points at the bottom right. In number fields, ↑/↓ step by 1 and Shift-↑/↓ by 10.
+4. Drag the axis sliders (top left) or type a value next to them; set the size in points at the bottom right. In number fields, ↑/↓ step by 1 and Shift-↑/↓ by 10. Scroll sideways to see text wider than the window.
 5. Use the instance menu (bottom left) to jump to a named static instance location.
 
 ## Notes
